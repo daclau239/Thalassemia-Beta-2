@@ -665,6 +665,26 @@ def tables_to_excel(tables: dict) -> bytes:
 
 
 # ---------------------------------------------------------------- RENDER (Streamlit)
+def algorithm_tables(bundle):
+    a, b = [bundle[k].set_index("Thuật toán") for k in ("metrics_a_df", "metrics_b_df")]
+    tables = {}
+    counts = ["TP", "FP", "FN", "TN"]
+    labels = {"Accuracy (%)": "Độ chính xác (%)", "Sensitivity (%)": "Độ nhạy (%)",
+              "Specificity (%)": "Độ đặc hiệu (%)", "AP": "Average precision (AP)"}
+    for name in b.index:
+        pair = pd.DataFrame({"A · CBC": a.loc[name], "B · CBC + Ferritin": b.loc[name]})
+        detail = pair.drop(index=counts).rename(index=labels)
+        detail["B − A"] = detail.iloc[:, 1] - detail.iloc[:, 0]
+        rows = []
+        for model, values in pair.items():
+            tp, fp_, fn, tn = (int(values[c]) for c in counts)
+            for pred, pos, neg in [("Dương (TP, FP)", tp, fp_), ("Âm (FN, TN)", fn, tn)]:
+                rows.append({"Mô hình": model, "Dự đoán": pred, "Thực tế mang gen": pos,
+                             "Thực tế không mang gen": neg, "Tổng": pos + neg})
+        tables[name] = (detail.rename_axis("Chỉ tiêu").reset_index(), pd.DataFrame(rows))
+    return tables
+
+
 def render_analysis_tables(bundle, df_res, features_cbc, features_full, cut=0.45):
     import streamlit as st
 
@@ -678,6 +698,10 @@ def render_analysis_tables(bundle, df_res, features_cbc, features_full, cut=0.45
     best = "XGBoost"
     exports = {"Nguon": pd.DataFrame([{"Dữ liệu": bundle["source"], "N": len(df_res), "N kiểm định": len(y), "Ngưỡng": cut}]),
                "Hieu_nang_A": bundle["metrics_a_df"], "Hieu_nang_B": bundle["metrics_b_df"]}
+
+    for name, (detail, matrix) in algorithm_tables(bundle).items():
+        exports["AB_" + name] = detail
+        exports["Matrix_" + name] = matrix
 
     # 1. So sánh toàn diện
     st.markdown("#### 1. So sánh toàn diện Mô hình A (chỉ CBC) và Mô hình B (CBC + Ferritin)")
@@ -694,36 +718,48 @@ def render_analysis_tables(bundle, df_res, features_cbc, features_full, cut=0.45
     roc = roc_curve_table(y, roc_in)
     st.line_chart(roc, height=320)
     exports["ROC"] = roc.reset_index()
-    th = threshold_table(y, pa_all[best], pb_all[best])
-    st.caption(f"Số liệu của mô hình {best}. Ngưỡng Youden = ngưỡng cân bằng tốt nhất giữa độ nhạy và độ đặc hiệu.")
-    st.dataframe(th, hide_index=True, width="stretch")
-    sp = screening_point_table(y, pa_all[best], pb_all[best])
-    st.markdown("**Điểm vận hành ưu tiên sàng lọc:**")
-    st.dataframe(sp, hide_index=True, width="stretch")
-    exports["2_Nguong"] = th; exports["2b_Diem_van_hanh"] = sp
+    st.caption("Số liệu của biểu đồ ROC · Mỗi dòng là độ nhạy nội suy tại cùng tỷ lệ dương tính giả (0–1).")
+    st.dataframe(exports["ROC"].round(5), hide_index=True, width="stretch", height=260)
+    st.caption("Ngưỡng Youden của A và B được xác định riêng trên tập kiểm định. Các điểm này dùng để khảo sát.")
+    for name in pb_all:
+        pa, pb = pa_all[name], pb_all[name]
+        st.markdown(f"**Ngưỡng phân loại · {name}**")
+        th = threshold_table(y, pa, pb)
+        st.dataframe(th, hide_index=True, width="stretch")
+        st.markdown(f"**Điểm vận hành ưu tiên sàng lọc · {name}**")
+        sp = screening_point_table(y, pa, pb)
+        st.dataframe(sp, hide_index=True, width="stretch")
+        exports["2_Nguong_" + name] = th
+        exports["2b_Diem_" + name] = sp
 
-    # 3. Tái phân loại
-    st.markdown(f"#### 3. Tái phân loại khi thêm Ferritin ({best}, ngưỡng {fnum(cut,2)})")
-    rc, nri = reclassification_table(y, pa_all[best], pb_all[best], cut)
-    st.dataframe(rc, hide_index=True, width="stretch")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("NRI ca mang gen", f"{nri['NRI ca mang gen']:+.1f}%")
-    c2.metric("NRI ca không mang gen", f"{nri['NRI ca không mang gen']:+.1f}%")
-    c3.metric("NRI tổng", f"{nri['NRI tổng']:+.1f}%")
-    exports["3_Tai_phan_loai"] = rc
-    exports["3b_NRI"] = pd.DataFrame([nri])
+    st.markdown(f"#### 3. Tái phân loại khi thêm Ferritin (ngưỡng {fnum(cut,2)})")
+    summaries = []
+    for name in pb_all:
+        rc, nri = reclassification_table(y, pa_all[name], pb_all[name], cut)
+        st.markdown(f"**{name}**")
+        st.dataframe(rc, hide_index=True, width="stretch")
+        exports["3_Nhom_" + name] = rc
+        summaries.append({"Thuật toán": name, **{k + " (%)": v for k, v in nri.items()}})
+    exports["3b_NRI"] = pd.DataFrame(summaries)
+    st.markdown("**Chỉ số tái phân loại (NRI)**")
+    st.dataframe(exports["3b_NRI"].round(3), hide_index=True, width="stretch")
 
-    # 4. Hiệu chuẩn
-    st.markdown("#### 4. Hiệu chuẩn xác suất (calibration)")
-    cc1, cc2 = st.columns(2)
-    for col, tag, p in ((cc1, "A (chỉ CBC)", pa_all[best]), (cc2, "B (CBC + Ferritin)", pb_all[best])):
-        with col:
+    st.markdown("#### 4. Hiệu chuẩn xác suất")
+    coefficients = []
+    for name in pb_all:
+        st.markdown(f"**{name}**")
+        frames = []
+        for tag, p in (("A", pa_all[name]), ("B", pb_all[name])):
             ct, slope, inter = calibration_table(y, p)
-            st.markdown(f"**Mô hình {tag}** — slope = {fnum(slope,2)}, intercept = {fnum(inter,2)}")
-            st.dataframe(ct, hide_index=True, width="stretch")
-            exports[f"4_He_so_{tag[0]}"] = pd.DataFrame([{"Slope": slope, "Intercept": inter}])
-            exports[f"4_Calib_{tag[0]}"] = ct
-    st.caption("Slope ≈ 1 và intercept ≈ 0 là hiệu chuẩn tốt; slope < 1 gợi ý mô hình dự đoán quá cực đoan (overfit).")
+            ct.insert(0, "Mô hình", tag)
+            frames.append(ct)
+            coefficients.append({"Thuật toán": name, "Mô hình": tag, "Slope": slope, "Intercept": inter})
+        combined = pd.concat(frames, ignore_index=True)
+        st.dataframe(combined, hide_index=True, width="stretch")
+        exports["4_Calib_" + name] = combined
+    exports["4_He_so"] = pd.DataFrame(coefficients)
+    st.markdown("**Hệ số hiệu chuẩn**")
+    st.dataframe(exports["4_He_so"].round(4), hide_index=True, width="stretch")
 
     # 5. SHAP thật
     st.markdown(f"#### 5. Tầm quan trọng biến — tính thật từ mô hình {best} đã huấn luyện")
@@ -1949,19 +1985,75 @@ def generate_hue_reference_dataset(n_total=300, seed=2026):
     return df
 
 
+@st.cache_data(show_spinner=False)
+def _sample_txt():
+    sample = generate_hue_reference_dataset()[ML_FEATURES_FULL + ["Nhãn_Mang_Gen"]]
+    return sample.to_csv(index=False, sep="\t").encode("utf-8-sig")
+
+
+def _decode_text(data):
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1258", "latin-1"):
+        try:
+            return unicodedata.normalize("NFC", data.decode(enc))
+        except UnicodeError:
+            continue
+    raise ValueError("Hãy lưu lại tệp ở dạng UTF-8.")
+
+
+def _decode_csv(data):
+    """Đọc bảng theo dòng tiêu đề để dấu phẩy thập phân không làm lệch cột."""
+    import csv
+    text = _decode_text(data).lstrip("\r\n")
+    if not text.strip():
+        raise ValueError("Tệp trống.")
+    header = text.splitlines()[0]
+    sep = max(("\t", ";", "|", ","), key=header.count)
+    if sep not in header:
+        if len(header.split()) < 2:
+            raise ValueError("Cần dòng tiêu đề và các cột ngăn bằng Tab, dấu phẩy, chấm phẩy hoặc |.")
+        rows = (line.split() for line in text.splitlines() if line.strip())
+    else:
+        rows = csv.reader(io.StringIO(text, newline=""), delimiter=sep, strict=True)
+    try:
+        columns = [v.strip() for v in next(rows)]
+        if len(set(columns)) != len(columns):
+            raise ValueError("Tên cột bị trùng.")
+        records = []
+        for i, row in enumerate(rows, 2):
+            if not any(v.strip() for v in row):
+                continue
+            if len(row) != len(columns):
+                raise ValueError(f"Dòng dữ liệu {i} có {len(row)} cột, cần {len(columns)}. "
+                                 "Nếu dùng dấu phẩy thập phân, hãy tách cột bằng Tab hoặc chấm phẩy.")
+            records.append(row)
+    except csv.Error as exc:
+        raise ValueError("Kiểm tra dấu ngoặc kép và dấu phân cách trong bảng.") from exc
+    return pd.DataFrame(records, columns=columns).replace(r"^\s*$", np.nan, regex=True)
+
+
 def prepare_research_data(df):
     df = df.copy()
-    df.columns = df.columns.astype(str).str.strip()
     label = "Nhãn_Mang_Gen"
     cols = ML_FEATURES_FULL + [label]
+    def key(name):
+        plain = unicodedata.normalize("NFKD", str(name).lower())
+        return re.sub("[^a-z0-9]", "", plain)
+    aliases = {key(c): c for c in cols}
+    aliases["hgbgl"] = "Hb_gL"
+    df.columns = [aliases.get(key(c), c) for c in df.columns]
     missing = [c for c in cols if c not in df]
     if missing:
         raise ValueError("Thiếu cột " + ", ".join(missing))
     if not df.columns.is_unique:
         raise ValueError("Tên cột bị trùng.")
-    df = df[cols].apply(pd.to_numeric, errors="coerce").astype(float)
+    df = df[cols].apply(lambda col: pd.to_numeric(
+        col.astype(str).str.strip().str.replace(",", ".", regex=False), errors="coerce"
+    )).astype(float)
     if not np.isfinite(df.to_numpy()).all():
-        raise ValueError("Hãy kiểm tra các ô trống hoặc không phải số.")
+        i, j = np.argwhere(~np.isfinite(df.to_numpy()))[0]
+        raise ValueError(f"Dòng {i + 2}, cột {cols[j]} trống hoặc không phải số hữu hạn.")
     if (df[ML_FEATURES_CBC] <= 0).any().any() or (df.Ferritin < 0).any():
         raise ValueError("Các chỉ số CBC phải dương và Ferritin phải không âm.")
     if set(df[label]) != {0, 1} or df[label].value_counts().min() < 5:
@@ -2016,21 +2108,21 @@ def train_and_evaluate_research_models(df):
         acc = (tp + tn) / (tp + tn + fp + fn) * 100.0
         sens = tp / (tp + fn) * 100.0 if (tp + fn) else 0.0
         spec = tn / (tn + fp) * 100.0 if (tn + fp) else 0.0
-        ppv = tp / (tp + fp) * 100.0 if (tp + fp) else 0.0
-        npv = tn / (tn + fn) * 100.0 if (tn + fn) else 0.0
+        ppv = tp / (tp + fp) * 100.0 if (tp + fp) else float("nan")
+        npv = tn / (tn + fn) * 100.0 if (tn + fn) else float("nan")
         auc = roc_auc_score(y_true, y_prob)
         pr_auc = average_precision_score(y_true, y_prob)
         brier = brier_score_loss(y_true, y_prob)
         return {
             "Thuật toán": name,
-            "Accuracy (%)": round(acc, 1),
-            "Sensitivity (%)": round(sens, 1),
-            "Specificity (%)": round(spec, 1),
-            "PPV (%)": round(ppv, 1),
-            "NPV (%)": round(npv, 1),
-            "ROC-AUC": round(auc, 3),
-            "PR-AUC": round(pr_auc, 3),
-            "Brier Score": round(brier, 3),
+            "Accuracy (%)": acc,
+            "Sensitivity (%)": sens,
+            "Specificity (%)": spec,
+            "PPV (%)": ppv,
+            "NPV (%)": npv,
+            "ROC-AUC": auc,
+            "AP": pr_auc,
+            "Brier Score": brier,
             "TP": int(tp), "FP": int(fp), "FN": int(fn), "TN": int(tn),
         }
 
@@ -2114,8 +2206,8 @@ def render_ml_research_lab():
     c1, c2 = st.columns([2, 1])
     with c1:
         uploaded_research = st.file_uploader(
-            "Tải bộ dữ liệu nghiên cứu (Excel/CSV có cột RBC, Hb_gL, HCT, MCV, MCH, MCHC_gL, RDW-CV, Ferritin, Nhãn_Mang_Gen)",
-            type=["xlsx", "csv"],
+            "Tải bộ dữ liệu nghiên cứu (Excel/CSV/TXT/TSV có cột RBC, Hb_gL, HCT, MCV, MCH, MCHC_gL, RDW-CV, Ferritin, Nhãn_Mang_Gen)",
+            type=["xlsx", "csv", "txt", "tsv"],
             key="ml_lab_uploader", on_change=_reset_research,
         )
     with c2:
@@ -2128,13 +2220,17 @@ def render_ml_research_lab():
             width="stretch",
         )
 
+    st.caption("TXT/TSV cần dòng tiêu đề và mỗi người một dòng. Có thể dùng Tab, chấm phẩy, dấu phẩy hoặc |. "
+               "Hb và MCHC dùng g/L. Nhãn 0 và 1 cần ít nhất 5 dòng mỗi nhóm. Chỉ tải dữ liệu đã ẩn danh.")
+    st.download_button("Tải mẫu TXT mô phỏng (300 dòng)", _sample_txt(),
+                       file_name="THAL_mo_phong.txt", mime="text/plain", on_click="ignore")
     state = st.session_state
     if use_sim:
         key, source = "demo", "Dữ liệu mô phỏng"
     elif uploaded_research is not None and st.button("Huấn luyện trên tệp đã chọn", type="primary"):
         raw = uploaded_research.getvalue()
         key = hashlib.sha256(raw).hexdigest()
-        source = "Dữ liệu tải lên"
+        source = ("Tệp mẫu mô phỏng" if raw == _sample_txt() else "Dữ liệu tải lên")
     elif "trained_ml_bundle" in state and "research_df" in state:
         key = state.trained_ml_bundle["dataset_id"]
     else:
@@ -2147,8 +2243,9 @@ def render_ml_research_lab():
             if key == "demo":
                 df_res = generate_hue_reference_dataset(300)
             else:
-                reader = pd.read_csv if uploaded_research.name.lower().endswith(".csv") else pd.read_excel
-                df_res = prepare_research_data(reader(io.BytesIO(raw)))
+                table = (pd.read_excel(io.BytesIO(raw)) if uploaded_research.name.lower().endswith(".xlsx")
+                         else _decode_csv(raw))
+                df_res = prepare_research_data(table)
             with st.spinner("Đang huấn luyện và kiểm định hai bộ mô hình…"):
                 bundle = train_and_evaluate_research_models(df_res)
             bundle.update(dataset_id=key, source=source)
@@ -2188,47 +2285,26 @@ def render_ml_research_lab():
     with tab_a:
         st.markdown("#### 1. Hiệu năng các chỉ số cổ điển và Mô hình A (Chỉ sử dụng 7 chỉ số CBC)")
         st.dataframe(
-            bundle["metrics_a_df"].drop(columns=["TP", "FP", "FN", "TN"]),
+            bundle["metrics_a_df"].round(4),
             hide_index=True,
             width="stretch",
         )
         st.markdown("#### 2. Hiệu năng Mô hình B (Kết hợp 7 chỉ số CBC và Ferritin huyết thanh)")
         st.dataframe(
-            bundle["metrics_b_df"].drop(columns=["TP", "FP", "FN", "TN"]),
+            bundle["metrics_b_df"].round(4),
             hide_index=True,
             width="stretch",
         )
 
     with tab_b:
-        ba, bb = bundle["best_a"], bundle["best_b"]
-        comp_df = pd.DataFrame([
-            {"Chỉ tiêu đánh giá": "Accuracy (%)", "Mô hình A (Chỉ CBC)": ba["Accuracy (%)"], "Mô hình B (CBC + Ferritin)": bb["Accuracy (%)"], "Chênh lệch": f"{bb['Accuracy (%)'] - ba['Accuracy (%)']:+.1f} điểm %"},
-            {"Chỉ tiêu đánh giá": "Sensitivity - Độ nhạy (%)", "Mô hình A (Chỉ CBC)": ba["Sensitivity (%)"], "Mô hình B (CBC + Ferritin)": bb["Sensitivity (%)"], "Chênh lệch": f"{bb['Sensitivity (%)'] - ba['Sensitivity (%)']:+.1f} điểm %"},
-            {"Chỉ tiêu đánh giá": "Specificity - Độ đặc hiệu (%)", "Mô hình A (Chỉ CBC)": ba["Specificity (%)"], "Mô hình B (CBC + Ferritin)": bb["Specificity (%)"], "Chênh lệch": f"{bb['Specificity (%)'] - ba['Specificity (%)']:+.1f} điểm %"},
-            {"Chỉ tiêu đánh giá": "Giá trị dự đoán dương - PPV (%)", "Mô hình A (Chỉ CBC)": ba["PPV (%)"], "Mô hình B (CBC + Ferritin)": bb["PPV (%)"], "Chênh lệch": f"{bb['PPV (%)'] - ba['PPV (%)']:+.1f} điểm %"},
-            {"Chỉ tiêu đánh giá": "Giá trị dự đoán âm - NPV (%)", "Mô hình A (Chỉ CBC)": ba["NPV (%)"], "Mô hình B (CBC + Ferritin)": bb["NPV (%)"], "Chênh lệch": f"{bb['NPV (%)'] - ba['NPV (%)']:+.1f} điểm %"},
-            {"Chỉ tiêu đánh giá": "Diện tích dưới đường cong ROC (ROC-AUC)", "Mô hình A (Chỉ CBC)": ba["ROC-AUC"], "Mô hình B (CBC + Ferritin)": bb["ROC-AUC"], "Chênh lệch": f"{bb['ROC-AUC'] - ba['ROC-AUC']:+.3f}"},
-            {"Chỉ tiêu đánh giá": "Diện tích PR-AUC", "Mô hình A (Chỉ CBC)": ba["PR-AUC"], "Mô hình B (CBC + Ferritin)": bb["PR-AUC"], "Chênh lệch": f"{bb['PR-AUC'] - ba['PR-AUC']:+.3f}"},
-            {"Chỉ tiêu đánh giá": "Điểm hiệu chỉnh xác suất (Brier Score)", "Mô hình A (Chỉ CBC)": ba["Brier Score"], "Mô hình B (CBC + Ferritin)": bb["Brier Score"], "Chênh lệch": f"{bb['Brier Score'] - ba['Brier Score']:+.3f}"},
-        ])
-        st.dataframe(comp_df, hide_index=True, width="stretch")
-
-        st.markdown(f"#### Ma trận nhầm lẫn (XGBoost: CBC + Ferritin) trên tập kiểm định (n = {len(bundle['y_test'])})")
-        cm_df = pd.DataFrame([
-            {
-                "Dự đoán từ mô hình": "Nguy cơ cao (Dương tính)",
-                "Thực tế: Mang gen": f"{bb['TP']} (TP - Dương tính thật)",
-                "Thực tế: Không mang gen": f"{bb['FP']} (FP - Dương tính giả)",
-                "Tổng cộng": f"{bb['TP'] + bb['FP']} (PPV = {bb['PPV (%)']:.1f}%)",
-            },
-            {
-                "Dự đoán từ mô hình": "Nguy cơ thấp (Âm tính)",
-                "Thực tế: Mang gen": f"{bb['FN']} (FN - Âm tính giả)",
-                "Thực tế: Không mang gen": f"{bb['TN']} (TN - Âm tính thật)",
-                "Tổng cộng": f"{bb['FN'] + bb['TN']} (NPV = {bb['NPV (%)']:.1f}%)",
-            },
-        ])
-        st.dataframe(cm_df, hide_index=True, width="stretch")
+        st.caption(f"Tập kiểm định gồm {bundle['n_test']} người, ngưỡng 0,45. "
+                   "A dùng CBC, B thêm Ferritin. Chênh lệch tỷ lệ tính bằng điểm phần trăm. "
+                   "Ô trống biểu thị chỉ số không tính được.")
+        for name, (detail, matrix) in algorithm_tables(bundle).items():
+            st.markdown(f"#### {name}")
+            st.dataframe(detail.round(4), hide_index=True, width="stretch")
+            st.markdown(f"**Ma trận nhầm lẫn · {name}**")
+            st.dataframe(matrix, hide_index=True, width="stretch")
 
     with tab_cm:
         if st.toggle("Hiện phân tích chuyên sâu và xuất Excel", key="advanced_" + key):
@@ -3749,15 +3825,6 @@ def render_codebook_panel():
     return build_codebook()
 
 
-def _decode_csv(data):
-    for enc in ("utf-8-sig", "utf-16", "cp1258", "latin-1"):
-        try:
-            return pd.read_csv(io.BytesIO(data), sep=None, engine="python", encoding=enc)
-        except UnicodeError:
-            continue
-    raise ValueError("Không đọc được bảng văn bản (sai mã hóa ký tự).")
-
-
 def _docx_tables(data):
     from docx import Document
     out = []
@@ -3961,6 +4028,8 @@ def load_file_rows(name, data, default_alt, ai_ok, cb=None):
     try:
         tables = read_tables_cached(name, data)
     except Exception:
+        if ext == ".txt" and any(sep in _decode_text(data).partition("\n")[0] for sep in ("\t", ";", "|", ",")):
+            raise
         if ext not in (".txt", *WORD_EXT):
             raise
 
@@ -3973,7 +4042,7 @@ def load_file_rows(name, data, default_alt, ai_ok, cb=None):
         return rows, notes
 
     if ext in (".txt", *WORD_EXT):
-        text = docx_text(data) if ext in WORD_EXT else data.decode("utf-8-sig", errors="replace")
+        text = docx_text(data) if ext in WORD_EXT else _decode_text(data)
         if not text.strip():
             raise RuntimeError("Tài liệu không có nội dung chữ")
         if not ai_ok:
@@ -4289,7 +4358,7 @@ def render_batch_page(user):
     with st.container(border=True):
         st.subheader(":material/upload_file: 1. Tải hồ sơ")
         files = st.file_uploader(
-            f"Chọn tối đa {BATCH_MAX_FILES} file — Excel/CSV/Word/PDF/ảnh/SPSS/Stata/SAS/R",
+            f"Chọn tối đa {BATCH_MAX_FILES} file — Excel/CSV/TXT/TSV/Word/PDF/ảnh/SPSS/Stata/SAS/R",
             type=UPLOAD_TYPES,
             accept_multiple_files=True, key="batch_files",
         )
@@ -4298,7 +4367,7 @@ def render_batch_page(user):
             key="batch_default_alt",
         )
         ai_ok = st.checkbox(
-            "Tôi xác nhận người bệnh đã đồng ý và cho phép gửi PDF/ảnh/nội dung Word, hoặc TÊN CỘT của file bảng, tới dịch vụ AI để đọc/ghép dữ liệu.",
+            "Tôi xác nhận người bệnh đã đồng ý và cho phép gửi PDF/ảnh/nội dung TXT dạng phiếu hoặc Word, hoặc TÊN CỘT của file bảng, tới dịch vụ AI để đọc/ghép dữ liệu.",
             key="batch_ai_consent",
         )
         b1, b2 = st.columns(2)
