@@ -1098,15 +1098,46 @@ def _connection_kwargs(dsn=None):
     )
 
 
+def _db_notice(error):
+    # Only return fixed messages. Driver errors can contain credentials and host names.
+    while error.__cause__ is not None:
+        error = error.__cause__
+    code = getattr(error, "sqlstate", None)
+    msg = str(error).lower()
+    if code == "42501" or "permission denied" in msg:
+        return "Tài khoản PostgreSQL thiếu quyền trên schema, bảng hoặc sequence. Nhờ quản trị viên kiểm tra quyền khởi tạo và sử dụng kho hồ sơ."
+    if "tenant or user not found" in msg or "role " in msg and "does not exist" in msg:
+        return "Không tìm thấy tài khoản hoặc dự án. Đối chiếu DB_USER và DB_HOST với cùng cấu hình kết nối."
+    if code in ("28P01", "28000") or "password authentication failed" in msg or "no password supplied" in msg:
+        return "PostgreSQL từ chối đăng nhập. Kiểm tra DB_USER và DB_PASSWORD hoặc thông tin đăng nhập trong DATABASE_URL."
+    if code == "3D000" or "database " in msg and "does not exist" in msg:
+        return "Không tìm thấy cơ sở dữ liệu. Kiểm tra DB_NAME hoặc tên cơ sở dữ liệu trong DATABASE_URL."
+    if any(x in msg for x in ("getaddrinfo", "resolve", "translate host", "name or service not known", "nodename nor servname")):
+        return "Không phân giải được tên máy chủ. Kiểm tra DB_HOST hoặc tên máy chủ trong DATABASE_URL."
+    if code == "53300" or "too many clients" in msg or "max client connections" in msg:
+        return "Máy chủ đã đạt giới hạn kết nối. Kiểm tra số kết nối đang mở rồi thử lại."
+    if "ssl" in msg or "certificate" in msg:
+        return "Lỗi kết nối mã hóa. Kiểm tra cấu hình SSL và chứng chỉ của máy chủ PostgreSQL."
+    if "refused" in msg:
+        return "Máy chủ từ chối kết nối. Kiểm tra trạng thái dịch vụ, máy chủ và cổng PostgreSQL."
+    if "unreachable" in msg:
+        return "Không có đường mạng tới máy chủ. Kiểm tra địa chỉ kết nối phù hợp với mạng nơi chạy ứng dụng."
+    if "timeout" in msg or "timed out" in msg or type(error).__name__ == "PoolTimeout":
+        return "Hết thời gian chờ kết nối. Kiểm tra trạng thái máy chủ, cổng và giới hạn kết nối."
+    if any(x in msg for x in ("invalid uri", "invalid connection", "missing ", "percent-encoded", "invalid port")):
+        return "Định dạng kết nối chưa hợp lệ. Kiểm tra DATABASE_URL hoặc dùng các trường DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD."
+    return "Chưa mở được kho PostgreSQL. Quản trị viên cần kiểm tra nhật ký máy chủ và cấu hình kết nối."
+
+
 @st.cache_resource(show_spinner=False)
-def _get_pool(dsn=None):
+def _get_pool(config_id, _dsn=None):
     try:
         from psycopg_pool import ConnectionPool
     except ModuleNotFoundError:
         return None
-    kwargs = dict(_connection_kwargs(dsn))
+    kwargs = dict(_connection_kwargs(_dsn))
     conninfo = kwargs.pop("conninfo", "")
-    opts = dict(conninfo=conninfo, kwargs=kwargs, min_size=1, max_size=6,
+    opts = dict(conninfo=conninfo, kwargs=kwargs, min_size=0, max_size=6,
                 max_idle=240, timeout=8, open=True)
     try:
         return ConnectionPool(check=ConnectionPool.check_connection, **opts)
@@ -1115,13 +1146,13 @@ def _get_pool(dsn=None):
 
 
 class PersistentPGConnection:
-    def __init__(self, dsn=None):
+    def __init__(self, dsn=None, *, direct=False):
         if psycopg is None:
             raise RuntimeError(
                 "Thiếu thư viện psycopg. Hãy thêm `psycopg[binary]` vào requirements.txt."
             )
         self._pool = None
-        pool = _get_pool(dsn)
+        pool = None if direct else _get_pool(DB_CONFIG_ID, dsn)
         try:
             if pool is not None:
                 self._conn = pool.getconn()
@@ -1175,6 +1206,9 @@ if LOCAL_DB:
     ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
     ADMIN_EMAIL = "admin@thalassemia.local"
 DB_INTEGRITY_ERRORS += (sqlite3.IntegrityError,)
+DB_CONFIG_ID = hashlib.sha256(json.dumps(
+    [LOCAL_DB, DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DATABASE_URL]
+).encode()).hexdigest()
 
 
 class LocalConnection(sqlite3.Connection):
@@ -1383,8 +1417,8 @@ def _sync_postgres_sequences(conn):
 
 
 @st.cache_resource(show_spinner="Đang khởi tạo cơ sở dữ liệu...")
-def _init_database_once(_version):
-    conn = _local_connection() if LOCAL_DB else PersistentPGConnection(DATABASE_URL or None)
+def _init_database_once(version, config_id):
+    conn = _local_connection() if LOCAL_DB else PersistentPGConnection(DATABASE_URL or None, direct=True)
     try:
         _create_postgres_schema(conn)
         if LOCAL_DB:
@@ -1412,9 +1446,9 @@ def _ensure_schema_once():
     if time.time() - state["db_fail_at"] < 20:
         raise RuntimeError(state["db_err"] or "Không kết nối được database.")
     try:
-        _init_database_once(DB_SCHEMA_READY)
+        _init_database_once(DB_SCHEMA_READY, DB_CONFIG_ID)
     except Exception as exc:
-        state["db_fail_at"], state["db_err"] = time.time(), str(exc)
+        state["db_fail_at"], state["db_err"] = time.time(), _db_notice(exc)
         raise
 
 
@@ -2364,19 +2398,21 @@ if not _database_is_configured():
 
 
 @st.cache_resource(show_spinner=False)
-def _init_admin_once(_username):
+def _init_admin_once(username, config_id):
     ensure_default_admin()
     return True
 
 
 def _retry_db():
-    _net_state()["db_fail_at"] = 0.0
+    _net_state().update(db_fail_at=0.0, db_err="")
+    st.session_state.pop("_db_notice", None)
     st.session_state.pop("_research_only", None)
 
 
 if st.session_state.get("_research_only"):
     _finish_boot()
-    st.warning("Bạn đang ở chế độ nghiên cứu. Chưa kết nối kho hồ sơ.")
+    st.warning(st.session_state.get("_db_notice", "Chưa kết nối kho hồ sơ."))
+    st.caption("Chế độ nghiên cứu không lưu hồ sơ. Chỉ tải dữ liệu đã ẩn danh.")
     st.button("Thử kết nối lại", on_click=_retry_db)
     render_ml_research_lab()
     st.stop()
@@ -2388,23 +2424,19 @@ try:
         raise ValueError("DB_PORT")
     with st.spinner("Đang kiểm tra kết nối kho hồ sơ…"):
         _ensure_schema_once()
-        _init_admin_once(ADMIN_USERNAME or "-")
+        _init_admin_once(ADMIN_USERNAME or "-", DB_CONFIG_ID)
 except Exception as exc:
     _finish_boot()
-    st.title("THAL-SCREEN AI")
     if LOCAL_DB:
-        st.error("Không mở được SQLite. Kiểm tra quyền ghi của thư mục chứa dữ liệu.")
+        notice = "Không mở được SQLite. Kiểm tra quyền ghi của thư mục chứa dữ liệu."
     elif DB_HOST and not 1 <= DB_PORT <= 65535:
-        st.error("DB_PORT phải là số nguyên từ 1 đến 65535. Hãy kiểm tra Secrets.")
+        notice = "DB_PORT phải là số nguyên từ 1 đến 65535. Hãy kiểm tra Secrets."
     elif psycopg is None:
-        st.error("Thiếu trình kết nối PostgreSQL. Hãy cài psycopg[binary,pool] trong requirements.txt.")
+        notice = "Thiếu trình kết nối PostgreSQL. Hãy cài psycopg[binary,pool] trong requirements.txt."
     else:
-        st.error(f"Không thể mở PostgreSQL ({type(exc).__name__}). Kiểm tra Secrets, kết nối và quyền tạo bảng.")
-    st.caption("Chức năng ghi hồ sơ đang tạm khóa để bảo vệ dữ liệu.")
-    st.button("Thử kết nối lại", on_click=_retry_db)
-    if st.button("Mở nghiên cứu không lưu hồ sơ"):
-        st.session_state["_research_only"] = True
-        st.rerun()
+        notice = _net_state()["db_err"] or _db_notice(exc)
+    st.session_state.update(_research_only=True, _db_notice=notice)
+    st.rerun()
     st.stop()
 _finish_boot()
 
