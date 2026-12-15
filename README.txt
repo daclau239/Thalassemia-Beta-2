@@ -1,48 +1,13 @@
-# --- Giao diện & kết nối ---
+THAL-SCREEN AI
+Chép code finish.py và requirements.txt vào thư mục gốc trên GitHub. Giữ nguyên tên tệp.
+Hai tệp code public.txt và thalassemia.txt cùng dùng danh sách thư viện trong requirements.txt.
+Chạy trên máy với Python 3.11 hoặc 3.12
+python -m pip install -r requirements.txt
+python -m streamlit run "code finish.py"
 
-streamlit>=1.45.0
-
-requests>=2.31.0
-
-
-
-# --- Cơ sở dữ liệu PostgreSQL (Supabase) ---
-
-psycopg[binary,pool]>=3.2.0
-
-
-
-# --- Xử lý dữ liệu & Mô hình Học máy (THAL-SCREEN AI) ---
-
-numpy>=1.26.0
-
-pandas>=2.2.0
-
-scikit-learn>=1.5.0
-
-xgboost>=2.1.0
-
-
-
-# --- Xuất báo cáo Word & Excel ---
-
-python-docx>=1.1.0
-
-XlsxWriter>=3.2.0
-
-openpyxl>=3.1.0
-
-
-
-# --- Đọc file phần mềm thống kê & định dạng bảng mở rộng ---
-
-pyreadstat>=1.2.7   # SPSS (.sav, .zsav, .por)
-
-pyreadr>=0.5.0      # R (.rds, .RData, .rda)
-
-xlrd>=2.0.1         # Excel cũ (.xls)
-
-odfpy>=1.4.1        # OpenDocument (.ods)
-
-pyarrow>=15.0.0     # Parquet & tăng tốc pandas
-
+Huấn luyện và kiểm định
+Thử THAL_mo_phong.txt với 300 dòng dữ liệu giả lập. Không dùng kết quả mẫu cho chẩn đoán.
+Dùng Tab giữa các cột, g/L cho Hb và MCHC. Nhãn 0 và 1 cần ít nhất 5 mẫu mỗi nhóm.
+Ở Bảng 3.6 và 3.7, xem A, B, chênh lệch và ma trận từng thuật toán.
+Trong Phân tích chuyên sâu & Excel, bật công tắc để xem các bảng và tải Excel.
+Chỉ tải dữ liệu đã ẩn danh lên ứng dụng. Không đưa hồ sơ thật hoặc mật khẩu lên GitHub.
