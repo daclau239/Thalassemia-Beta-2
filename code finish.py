@@ -1084,14 +1084,18 @@ except (ImportError, OSError):
     DB_INTEGRITY_ERRORS = ()
 
 
+SUPABASE_POOLER = bool(DB_HOST.lower().endswith(".pooler.supabase.com") and DB_USER and DB_PASSWORD)
+
+
 def _connection_kwargs(dsn=None):
     if DB_HOST and DB_USER and DB_PASSWORD:
         return {
+            **({"sslmode": "require"} if SUPABASE_POOLER else {}),
             "host": DB_HOST, "port": DB_PORT, "dbname": DB_NAME or "postgres",
-            "user": DB_USER, "password": DB_PASSWORD, "connect_timeout": 5, "prepare_threshold": None,
+            "user": DB_USER, "password": DB_PASSWORD, "connect_timeout": 10, "prepare_threshold": None,
         }
     if dsn:
-        return {"conninfo": dsn, "connect_timeout": 5, "prepare_threshold": None}
+        return {"conninfo": dsn, "connect_timeout": 10, "prepare_threshold": None}
     raise RuntimeError(
         "Chưa cấu hình database. Cần DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD "
         "trong Streamlit Secrets, hoặc một DATABASE_URL hợp lệ."
@@ -1104,6 +1108,20 @@ def _db_notice(error):
         error = error.__cause__
     code = getattr(error, "sqlstate", None)
     msg = str(error).lower()
+    if "circuit breaker" in msg:
+        return "Supabase tạm ngắt kết nối. Đồng bộ mật khẩu mới ở mọi ứng dụng rồi chờ trước khi thử lại."
+    if "project is paused" in msg or "project has been paused" in msg:
+        return "Dự án Supabase đang tạm dừng. Hãy khôi phục dự án trong Dashboard."
+    if "maxclients" in msg or "max client" in msg or "maxconnections" in msg:
+        return "Pooler đã đạt giới hạn kết nối. Kiểm tra Pooler Logs và các phiên đang mở."
+    if "tenant" in msg and ("not found" in msg or "invalid" in msg):
+        return "Supabase không nhận ra dự án. Sao chép lại Host, Port và User từ cùng mục Connect."
+    if "authentication" in msg or "wrong password" in msg or "invalid password" in msg:
+        return "Xác thực thất bại. Kiểm tra DB_USER và mật khẩu cơ sở dữ liệu đã cập nhật."
+    if "server closed" in msg or "eof" in msg or "reset by peer" in msg:
+        return "Máy chủ đóng kết nối. Kiểm tra Pooler Logs và trạng thái dự án."
+    if "read-only" in msg or code == "25006":
+        return "Cơ sở dữ liệu đang ở chế độ chỉ đọc. Kiểm tra trạng thái và dung lượng dự án."
     if code == "42501" or "permission denied" in msg:
         return "Tài khoản PostgreSQL thiếu quyền trên schema, bảng hoặc sequence. Nhờ quản trị viên kiểm tra quyền khởi tạo và sử dụng kho hồ sơ."
     if "tenant or user not found" in msg or "role " in msg and "does not exist" in msg:
@@ -1126,7 +1144,29 @@ def _db_notice(error):
         return "Hết thời gian chờ kết nối. Kiểm tra trạng thái máy chủ, cổng và giới hạn kết nối."
     if any(x in msg for x in ("invalid uri", "invalid connection", "missing ", "percent-encoded", "invalid port")):
         return "Định dạng kết nối chưa hợp lệ. Kiểm tra DATABASE_URL hoặc dùng các trường DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD."
-    return "Chưa mở được kho PostgreSQL. Quản trị viên cần kiểm tra nhật ký máy chủ và cấu hình kết nối."
+    return "Kiểm tra Pooler Logs nếu lỗi ở bước kết nối, hoặc Postgres Logs nếu đã kết nối."
+
+
+def _db_failure(stage, exc):
+    # Avoid returning raw driver errors, which may include connection parameters.
+    root = exc
+    while root.__cause__ is not None:
+        root = root.__cause__
+    sqlstate = getattr(root, "sqlstate", None) or "-----"
+    kind = type(root).__name__
+    frame = root.__traceback__
+    line = 0
+    while frame:
+        if frame.tb_frame.f_code.co_filename == __file__:
+            line = frame.tb_lineno
+        frame = frame.tb_next
+    tag = f"{stage} / {kind} / {sqlstate} / L{line}"
+    print(f"[THAL-DB] {tag}", flush=True)
+    return f"{tag} · {_db_notice(exc)}"
+
+
+class DatabaseStartupError(RuntimeError):
+    pass
 
 
 @st.cache_resource(show_spinner=False)
@@ -1152,7 +1192,7 @@ class PersistentPGConnection:
                 "Thiếu thư viện psycopg. Hãy thêm `psycopg[binary]` vào requirements.txt."
             )
         self._pool = None
-        pool = None if direct else _get_pool(DB_CONFIG_ID, dsn)
+        pool = None if direct or SUPABASE_POOLER else _get_pool(DB_CONFIG_ID, dsn)
         try:
             if pool is not None:
                 self._conn = pool.getconn()
@@ -1391,6 +1431,7 @@ def _migrate_local_sqlite_once(conn):
             "round2_completed": 0, "round3_completed": 0,
         })
         local.close()
+        _sync_postgres_sequences(conn)
         conn.execute(
             "INSERT INTO system_meta(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
@@ -1404,7 +1445,7 @@ def _migrate_local_sqlite_once(conn):
             pass
         st.warning(
             "Đã kết nối database bền vững nhưng không thể tự động chuyển dữ liệu SQLite cũ: "
-            f"{exc}"
+            "Kiểm tra cấu trúc dữ liệu nguồn."
         )
 
 
@@ -1418,20 +1459,29 @@ def _sync_postgres_sequences(conn):
 
 @st.cache_resource(show_spinner="Đang khởi tạo cơ sở dữ liệu...")
 def _init_database_once(version, config_id):
-    conn = _local_connection() if LOCAL_DB else PersistentPGConnection(DATABASE_URL or None, direct=True)
+    conn = None
+    stage = "01 Kết nối"
     try:
+        conn = _local_connection() if LOCAL_DB else PersistentPGConnection(DATABASE_URL or None, direct=True)
+        stage = "02 Kiểm tra phiên"
+        conn.execute("SELECT 1").fetchone()
+        stage = "03 Cấu trúc bảng"
         _create_postgres_schema(conn)
-        if LOCAL_DB:
-            conn.commit()
-            return True
-        _migrate_local_sqlite_once(conn)
-        _sync_postgres_sequences(conn)
+        if not LOCAL_DB and os.path.exists(LOCAL_SQLITE_PATH):
+            stage = "04 Nhập dữ liệu cũ"
+            _migrate_local_sqlite_once(conn)
+        stage = "05 Xác nhận giao dịch"
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise DatabaseStartupError(_db_failure(stage, exc)) from None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
     return True
 
 
@@ -1444,11 +1494,11 @@ def _net_state():
 def _ensure_schema_once():
     state = _net_state()
     if time.time() - state["db_fail_at"] < 20:
-        raise RuntimeError(state["db_err"] or "Không kết nối được database.")
+        raise DatabaseStartupError(state["db_err"] or "Không kết nối được database.")
     try:
         _init_database_once(DB_SCHEMA_READY, DB_CONFIG_ID)
     except Exception as exc:
-        state["db_fail_at"], state["db_err"] = time.time(), _db_notice(exc)
+        state["db_fail_at"], state["db_err"] = time.time(), (str(exc) if isinstance(exc, DatabaseStartupError) else _db_failure("00 Khởi tạo", exc))
         raise
 
 
@@ -2407,12 +2457,15 @@ def _retry_db():
     _net_state().update(db_fail_at=0.0, db_err="")
     st.session_state.pop("_db_notice", None)
     st.session_state.pop("_research_only", None)
+    _init_database_once.clear(DB_SCHEMA_READY, DB_CONFIG_ID)
 
 
 if st.session_state.get("_research_only"):
     _finish_boot()
     st.warning(st.session_state.get("_db_notice", "Chưa kết nối kho hồ sơ."))
     st.caption("Chế độ nghiên cứu không lưu hồ sơ. Chỉ tải dữ liệu đã ẩn danh.")
+    if SUPABASE_POOLER:
+        st.caption(f"Supabase Pooler · Cổng {DB_PORT} · Yêu cầu SSL. Khi cần hỗ trợ, chỉ gửi mã lỗi ở trên.")
     st.button("Thử kết nối lại", on_click=_retry_db)
     render_ml_research_lab()
     st.stop()
@@ -2434,7 +2487,7 @@ except Exception as exc:
     elif psycopg is None:
         notice = "Thiếu trình kết nối PostgreSQL. Hãy cài psycopg[binary,pool] trong requirements.txt."
     else:
-        notice = _net_state()["db_err"] or _db_notice(exc)
+        notice = _net_state()["db_err"] or _db_failure("06 Tài khoản", exc)
     st.session_state.update(_research_only=True, _db_notice=notice)
     st.rerun()
     st.stop()
