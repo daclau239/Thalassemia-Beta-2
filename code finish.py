@@ -42,9 +42,8 @@ if not st.session_state.get("_started"):
 try:
     import numpy as np
     import pandas as pd
-    import requests
 except (ImportError, OSError, ValueError):
-    st.error("Không nạp được NumPy, pandas hoặc requests. Kiểm tra requirements.txt và cài lại các thư viện.")
+    st.error("Không nạp được NumPy hoặc pandas. Kiểm tra requirements.txt và cài lại các thư viện.")
     st.stop()
 
 # Chỉ định dạng các thành phần riêng của THAL-SCREEN, giữ màu chữ của Streamlit.
@@ -654,11 +653,14 @@ def individual_ab_summary(ml_res):
 # ---------------------------------------------------------------- xuất Excel
 def tables_to_excel(tables: dict) -> bytes:
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="xlsxwriter") as w:
+    with pd.ExcelWriter(buf, engine="xlsxwriter", engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}}) as w:
         for name, df in tables.items():
             d = df.drop(columns=[c for c in df.columns if str(c).startswith("_")], errors="ignore")
             d.to_excel(w, sheet_name=name[:31], index=False)
             ws = w.sheets[name[:31]]
+            ws.freeze_panes(1, min(2, len(d.columns)))
+            if len(d.columns) and len(d):
+                ws.autofilter(0, 0, len(d), len(d.columns)-1)
             for i, c in enumerate(d.columns):
                 ws.set_column(i, i, max(14, min(40, len(str(c)) + 4)))
     return buf.getvalue()
@@ -703,6 +705,7 @@ def render_analysis_tables(bundle, df_res, features_cbc, features_full, cut=0.45
         exports["AB_" + name] = detail
         exports["Matrix_" + name] = matrix
 
+    exports["Tong_hop"] = cohort_table(bundle, df_res)
     # 1. So sánh toàn diện
     st.markdown("#### 1. So sánh toàn diện Mô hình A (chỉ CBC) và Mô hình B (CBC + Ferritin)")
     cmp_df, notes = comparison_table(y, pa_all, pb_all, cut)
@@ -781,7 +784,7 @@ def render_analysis_tables(bundle, df_res, features_cbc, features_full, cut=0.45
     st.caption("Dữ liệu chuẩn: Shapiro–Wilk → Welch t-test, ngược lại Mann–Whitney U; p được hiệu chỉnh Holm cho nhiều so sánh.")
     exports["6_Mo_ta_2_nhom"] = ft
 
-    st.download_button("Tải toàn bộ bảng phân tích (.xlsx)", data=tables_to_excel(exports), on_click="ignore",
+    st.download_button("Tải toàn bộ bảng phân tích (.xlsx)", data=lambda: tables_to_excel(exports), on_click="ignore",
                        file_name="Bang_phan_tich_THAL_SCREEN_AI.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        icon=":material/download:", width="stretch")
@@ -2071,7 +2074,7 @@ def generate_hue_reference_dataset(n_total=300, seed=2026):
 
 @st.cache_data(show_spinner=False)
 def _sample_txt():
-    sample = generate_hue_reference_dataset()[ML_FEATURES_FULL + ["Nhãn_Mang_Gen"]]
+    sample = generate_hue_reference_dataset()[["ID"] + ML_FEATURES_FULL + ["Nhãn_Mang_Gen"]]
     return sample.to_csv(index=False, sep="\t").encode("utf-8-sig")
 
 
@@ -2126,12 +2129,14 @@ def prepare_research_data(df):
         return re.sub("[^a-z0-9]", "", plain)
     aliases = {key(c): c for c in cols}
     aliases["hgbgl"] = "Hb_gL"
+    aliases.update({k: "ID" for k in ("id", "manghiencuu", "manc", "madoituong", "participantid", "studyid")})
     df.columns = [aliases.get(key(c), c) for c in df.columns]
     missing = [c for c in cols if c not in df]
     if missing:
         raise ValueError("Thiếu cột " + ", ".join(missing))
     if not df.columns.is_unique:
         raise ValueError("Tên cột bị trùng.")
+    ids = df["ID"].fillna("").astype(str).str.strip() if "ID" in df else None
     df = df[cols].apply(lambda col: pd.to_numeric(
         col.astype(str).str.strip().str.replace(",", ".", regex=False), errors="coerce"
     )).astype(float)
@@ -2143,6 +2148,8 @@ def prepare_research_data(df):
     if set(df[label]) != {0, 1} or df[label].value_counts().min() < 5:
         raise ValueError("Nhãn_Mang_Gen cần có hai nhóm 0 và 1, mỗi nhóm ít nhất 5 dòng để chia tập và tính phương sai.")
     df[label] = df[label].astype(int)
+    if ids is not None:
+        df.insert(0, "ID", ids)
     df["Mentzer"] = (df["MCV"] / df["RBC"]).round(2)
     df["Green_King"] = ((df["MCV"] ** 2 * df["RDW-CV"]) / (10.0 * df["Hb_gL"])).round(2)
     df["RDWI"] = ((df["MCV"] * df["RDW-CV"]) / df["RBC"]).round(2)
@@ -2240,6 +2247,7 @@ def train_and_evaluate_research_models(df):
     nri_total = round((nri_events + nri_nonevents) * 100.0, 1)
 
     return {
+        "test_positions": idx_test,
         "X_test_a": X_cbc.iloc[idx_test].copy(), "X_test_b": X_full.iloc[idx_test].copy(),
         "y_test": y_test, "probs_test_a": probs_test_a, "probs_test_b": probs_test_b,
         "n_total": len(df),
@@ -2258,6 +2266,7 @@ def train_and_evaluate_research_models(df):
 def _reset_research():
     st.session_state.pop("trained_ml_bundle", None)
     st.session_state.pop("research_df", None)
+    st.session_state.pop("batch_results", None)
 
 
 def _clear_upload():
@@ -2265,22 +2274,121 @@ def _clear_upload():
     st.session_state.pop("ml_lab_uploader", None)
 
 
-@st.fragment
-def _show_individual(bundle):
-    pos = st.number_input("Số thứ tự mẫu kiểm định", 1, bundle["n_test"], 1)
-    row = bundle["X_test_b"].iloc[pos-1]
-    fer = row.Ferritin if st.checkbox("Dùng Ferritin", value=True) else None
-    try:
-        result = predict_thal_screen_ai(row.Hb_gL/10, row.RBC, row.MCV, row.MCH,
-                                        row["RDW-CV"], row.HCT, row.MCHC_gL, fer)
-        render_shap_explanation_card(result)
-    except Exception as exc:
-        st.error(f"Chưa thể tính đóng góp cá thể ({type(exc).__name__}). Hãy kiểm tra dữ liệu và XGBoost.")
+def cohort_table(bundle, data):
+    """Giữ thứ tự đầu vào, tính theo ma trận và lưu kết quả trong phiên hiện tại."""
+    if "cohort" in bundle:
+        return bundle["cohort"]
+    df = data.reset_index(drop=True)
+    ids = df["ID"].astype(str) if "ID" in df else pd.Series([""] * len(df))
+    table = pd.DataFrame({"STT": np.arange(1, len(df)+1), "Mã nghiên cứu": ids,
+                          "Tập": "Huấn luyện", "Nhãn thực tế": df["Nhãn_Mang_Gen"].astype(int)})
+    missing = ids.str.strip().isin(["", "nan", "None", "<NA>"])
+    table.loc[missing, "Mã nghiên cứu"] = table.loc[missing, "STT"].map(lambda n: f"NC-{n:04d}")
+    test = bundle["test_positions"]
+    table.loc[test, "Tập"] = "Kiểm định"
+    for side, features in (("a", ML_FEATURES_CBC), ("b", ML_FEATURES_FULL)):
+        for name, model in bundle["models_" + side].items():
+            scores = model.predict_proba(df[features])[:, 1].astype(float)
+            scores[test] = bundle["probs_test_" + side][name]
+            table[f"{name} {side.upper()} (%)"] = scores * 100
+    a, b = table["XGBoost A (%)"], table["XGBoost B (%)"]
+    table["B − A (điểm %)"] = b - a
+    table["Dự đoán B"] = (b >= 45).astype(int)
+    table["Đối chiếu B"] = np.where(table["Dự đoán B"] == table["Nhãn thực tế"], "Khớp", "Khác")
+    first = ["STT", "Mã nghiên cứu", "Tập", "Nhãn thực tế", "XGBoost A (%)", "XGBoost B (%)",
+             "B − A (điểm %)", "Dự đoán B", "Đối chiếu B"]
+    table = table[first + [c for c in table if c not in first]]
+    keep = [c for c in df.columns if c not in ("ID", "Nhãn_Mang_Gen")]
+    bundle["cohort"] = pd.concat([table, df[keep]], axis=1)
+    return bundle["cohort"]
+
+
+def _cohort_overview(bundle, data):
+    table = cohort_table(bundle, data)
+    key = bundle["dataset_id"]
+    st.markdown("#### Tổng hợp người tham gia")
+    st.caption("Mỗi dòng là một mẫu theo thứ tự đầu vào. A dùng CBC, B thêm Ferritin. "
+               "Dự đoán và đối chiếu dùng XGBoost B ở ngưỡng 45%. Nhãn 1 là mang gen, 0 là không mang gen.")
+    st.caption("Kết quả trên tập huấn luyện chỉ để xem lại. Các bảng hiệu năng chỉ dùng tập kiểm định.")
+    c1, c2, c3 = st.columns([2, 1, 1])
+    query = c1.text_input("Tìm mã nghiên cứu hoặc STT", key="search_"+key).strip()
+    group = c2.selectbox("Tập dữ liệu", ["Tất cả", "Kiểm định", "Huấn luyện"], key="split_"+key)
+    match = c3.selectbox("Đối chiếu B", ["Tất cả", "Khác", "Khớp"], key="match_"+key)
+    subset = table
+    if query:
+        subset = subset[subset["Mã nghiên cứu"].str.contains(query, case=False, regex=False) |
+                        (subset["STT"].astype(str) == query)]
+    for col, value in (("Tập", group), ("Đối chiếu B", match)):
+        if value != "Tất cả":
+            subset = subset[subset[col] == value]
+    st.caption(f"Hiển thị {len(subset)}/{len(table)} mẫu · {int(subset['Nhãn thực tế'].sum())} nhãn 1 · "
+               f"{int((subset['Đối chiếu B'] == 'Khác').sum())} dự đoán khác nhãn")
+    if subset.empty:
+        st.info("Không tìm thấy mẫu phù hợp. Hãy thay đổi bộ lọc.")
+    else:
+        st.dataframe(subset.round(4), hide_index=True, width="stretch", height=435,
+                     column_config={"STT": st.column_config.NumberColumn(pinned=True),
+                                    "Mã nghiên cứu": st.column_config.TextColumn(pinned=True)})
+    st.download_button("Tải Excel toàn bộ người tham gia", data=lambda: tables_to_excel({
+        "Tong_hop": table, "Kiem_dinh": table[table["Tập"] == "Kiểm định"],
+        "Thong_tin": pd.DataFrame([{"Nguồn": bundle["source"], "Ngưỡng XGBoost B (%)": 45,
+            "Lưu ý": "Chỉ đánh giá hiệu năng trên tập kiểm định. Một dòng tương ứng một mẫu."}])}),
+        file_name="Tong_hop_THAL.xlsx", on_click="ignore", icon=":material/download:")
+
+
+def _show_individual(bundle, data):
+    table = cohort_table(bundle, data)
+    key = bundle["dataset_id"]
+    st.markdown("#### Phân tích từng người")
+    col1, col2 = st.columns([1, 2])
+    group = col1.selectbox("Chọn tập", ["Tất cả", "Kiểm định", "Huấn luyện"], key="ig_"+key)
+    pool = table if group == "Tất cả" else table[table["Tập"] == group]
+    labels = {i: f"{n} · {code} · {part}" for i, n, code, part in pool.iloc[:, :3].itertuples(name=None)}
+    pos = col2.selectbox("Gõ mã hoặc STT để tìm", list(labels), format_func=labels.get, key="person_"+key+group)
+    if pos is None:
+        return
+    row = table.loc[pos]
+    if row["Tập"] == "Huấn luyện":
+        st.warning("Mẫu này đã tham gia huấn luyện. Không dùng kết quả này để đánh giá độc lập.")
+    else:
+        st.caption("Mẫu kiểm định · Không tham gia huấn luyện.")
+    a, b = row["XGBoost A (%)"], row["XGBoost B (%)"]
+    m = st.columns(4)
+    m[0].metric("Nhãn thực tế", str(row["Nhãn thực tế"]))
+    m[1].metric("XGBoost A", f"{a:.2f}%")
+    m[2].metric("XGBoost B", f"{b:.2f}%", f"{b-a:+.2f} điểm %")
+    m[3].metric("Dự đoán B · ngưỡng 45%", str(row["Dự đoán B"]), row["Đối chiếu B"], delta_color="off")
+    st.caption("Quy ước 1 là mang gen, 0 là không mang gen. Chỉ dùng cho nghiên cứu.")
+    st.markdown("**Xác suất theo thuật toán**")
+    scores = []
+    for name in bundle["models_a"]:
+        pa, pb = row[name+" A (%)"], row[name+" B (%)"]
+        scores.append({"Thuật toán": name, "A (%)": pa, "B (%)": pb, "B − A (điểm %)": pb-pa,
+                       "Nhãn A": int(pa >= 45), "Nhãn B": int(pb >= 45)})
+    comparison = pd.DataFrame(scores)
+    st.dataframe(comparison.round(4), hide_index=True, width="stretch")
+    st.markdown("**Chỉ số xét nghiệm và chỉ số tính toán**")
+    measures = data.iloc[[pos]][ML_FEATURES_FULL + ["Mentzer", "Green_King", "RDWI"]].rename(columns=FEATURE_VN)
+    st.dataframe(measures, hide_index=True, width="stretch")
+    side = st.radio("Giải thích dự đoán XGBoost", ["B · CBC và Ferritin", "A · CBC"], horizontal=True,
+                    key="which_"+key)[0].lower()
+    features = ML_FEATURES_FULL if side == "b" else ML_FEATURES_CBC
+    frame = data.iloc[[pos]][features]
+    contrib = tree_contributions(bundle["models_"+side]["XGBoost"], frame)[0]
+    detail = pd.DataFrame({"Chỉ số": [FEATURE_VN.get(c, c) for c in features],
+                           "Giá trị": frame.iloc[0].to_numpy(), "SHAP (log-odds)": contrib})
+    detail = detail.iloc[np.argsort(-np.abs(contrib))].reset_index(drop=True)
+    st.caption("SHAP dương làm tăng điểm dự đoán, SHAP âm làm giảm điểm. Đây là đóng góp của biến trong mô hình.")
+    st.bar_chart(detail, x="Chỉ số", y="SHAP (log-odds)", horizontal=True, height=285)
+    st.dataframe(detail.round(5), hide_index=True, width="stretch")
+    st.download_button("Tải Excel của mẫu đang chọn", data=lambda: tables_to_excel({
+        "Ho_so": table.loc[[pos]], "Thuat_toan": comparison, "SHAP_"+side.upper(): detail}),
+        file_name=f"THAL_STT_{pos+1}.xlsx", on_click="ignore", icon=":material/download:")
 
 
 def render_ml_research_lab():
     """Trang Huấn luyện & Kiểm định Mô hình Học máy bám sát Đề cương NCKH tại BV Trung ương Huế."""
-    st.header(":material/model_training: Huấn luyện & Kiểm định Mô hình Học máy (NCKH)")
+    st.header(":material/model_training: Phân tích nghiên cứu Thalassemia")
     st.caption(
         "Phân khu phục vụ trực tiếp Mục tiêu 1 & Mục tiêu 2 của Đề tài NCKH tại Bệnh viện Trung ương Huế: "
         "Khảo sát đặc điểm 7 chỉ số CBC + Ferritin, huấn luyện 3 thuật toán (Logistic Regression, Random Forest, XGBoost), "
@@ -2304,9 +2412,9 @@ def render_ml_research_lab():
             width="stretch",
         )
 
-    st.caption("TXT/TSV cần dòng tiêu đề và mỗi người một dòng. Có thể dùng Tab, chấm phẩy, dấu phẩy hoặc |. "
+    st.caption("Có thể thêm cột ID chứa mã nghiên cứu ẩn danh. TXT/TSV cần dòng tiêu đề và mỗi người một dòng. Có thể dùng Tab, chấm phẩy, dấu phẩy hoặc |. "
                "Hb và MCHC dùng g/L. Nhãn 0 và 1 cần ít nhất 5 dòng mỗi nhóm. Chỉ tải dữ liệu đã ẩn danh.")
-    st.download_button("Tải mẫu TXT mô phỏng (300 dòng)", _sample_txt(),
+    st.download_button("Tải mẫu TXT mô phỏng (300 dòng)", _sample_txt,
                        file_name="THAL_mo_phong.txt", mime="text/plain", on_click="ignore")
     state = st.session_state
     if use_sim:
@@ -2327,7 +2435,7 @@ def render_ml_research_lab():
             if key == "demo":
                 df_res = generate_hue_reference_dataset(300)
             else:
-                table = (pd.read_excel(io.BytesIO(raw)) if uploaded_research.name.lower().endswith(".xlsx")
+                table = (pd.read_excel(io.BytesIO(raw), dtype=object) if uploaded_research.name.lower().endswith(".xlsx")
                          else _decode_csv(raw))
                 df_res = prepare_research_data(table)
             with st.spinner("Đang huấn luyện và kiểm định hai bộ mô hình…"):
@@ -2343,6 +2451,8 @@ def render_ml_research_lab():
                 st.error(f"Không thể huấn luyện ({type(exc).__name__}). Hãy kiểm tra định dạng và tải lại tệp.")
             return
     bundle, df_res = state.trained_ml_bundle, state.research_df
+    if "ID" in df_res and df_res.loc[df_res["ID"].ne(""), "ID"].duplicated().any():
+        st.warning("Có mã ID trùng. Dùng STT để phân biệt. Nếu nhiều dòng thuộc cùng một người, hãy kiểm tra lại trước khi diễn giải hiệu năng vì có thể trùng giữa hai tập.")
     st.info(bundle["source"] + " · Chỉ dùng cho nghiên cứu. Ngưỡng đánh giá 0,45. Không dùng để chẩn đoán.")
 
     k1, k2, k3, k4 = st.columns(4)
@@ -2359,60 +2469,68 @@ def render_ml_research_lab():
         delta=f"NRI: {bundle['nri_pct']:+.1f}%",
     )
 
-    tab_a, tab_b, tab_cm, tab_data = st.tabs([
-        ":material/compare_arrows: Bảng 3.4 & 3.5: So sánh Hiệu năng Mô hình",
-        ":material/fact_check: Bảng 3.6 & 3.7: Giá trị bổ sung của Ferritin & Ma trận nhầm lẫn",
-        ":material/bar_chart: Phân tích chuyên sâu & Excel",
-        f":material/table_view: Dữ liệu (N = {len(df_res)})",
-    ])
-
-    with tab_a:
-        st.markdown("#### 1. Hiệu năng các chỉ số cổ điển và Mô hình A (Chỉ sử dụng 7 chỉ số CBC)")
-        st.dataframe(
-            bundle["metrics_a_df"].round(4),
-            hide_index=True,
-            width="stretch",
-        )
-        st.markdown("#### 2. Hiệu năng Mô hình B (Kết hợp 7 chỉ số CBC và Ferritin huyết thanh)")
-        st.dataframe(
-            bundle["metrics_b_df"].round(4),
-            hide_index=True,
-            width="stretch",
-        )
-
-    with tab_b:
-        st.caption(f"Tập kiểm định gồm {bundle['n_test']} người, ngưỡng 0,45. "
-                   "A dùng CBC, B thêm Ferritin. Chênh lệch tỷ lệ tính bằng điểm phần trăm. "
-                   "Ô trống biểu thị chỉ số không tính được.")
-        for name, (detail, matrix) in algorithm_tables(bundle).items():
-            st.markdown(f"#### {name}")
-            st.dataframe(detail.round(4), hide_index=True, width="stretch")
-            st.markdown(f"**Ma trận nhầm lẫn · {name}**")
-            st.dataframe(matrix, hide_index=True, width="stretch")
-
-    with tab_cm:
-        if st.toggle("Hiện phân tích chuyên sâu và xuất Excel", key="advanced_" + key):
-            try:
-                with st.spinner("Đang tạo các bảng phân tích…"):
-                    render_analysis_tables(bundle, df_res, ML_FEATURES_CBC, ML_FEATURES_FULL)
-            except Exception as exc:
-                st.error(f"Chưa tạo được bảng chuyên sâu ({type(exc).__name__}). Kiểm tra SciPy và XlsxWriter. Các thẻ khác vẫn sử dụng được.")
-
-    with tab_data:
-        st.dataframe(df_res, hide_index=True, width="stretch")
-        csv_bytes = df_res.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            f"Tải bộ dữ liệu N = {len(df_res)} (.csv) phục vụ phân tích R / Python",
-            data=csv_bytes, on_click="ignore",
-            file_name=f"THAL_{key[:8]}_N{len(df_res)}.csv",
-            mime="text/csv",
-            icon=":material/download:",
-            width="stretch",
-        )
+    _research_results(bundle, df_res)
 
 
-    if st.toggle("Xem phân tích cá thể trên tập kiểm định", key="case_" + key):
-        _show_individual(bundle)
+@st.fragment
+def _research_results(bundle, df_res):
+    key = bundle["dataset_id"]
+    overview, person, tab_a, tab_b, tab_cm, tab_data = st.tabs(
+        ["Tổng hợp", "Từng người", "Hiệu năng", "So sánh A/B", "Chuyên sâu & Excel", "Dữ liệu"],
+        key="research_views_"+key, on_change="rerun")
+    if overview.open:
+        with overview:
+            _cohort_overview(bundle, df_res)
+    if person.open:
+        with person:
+            _show_individual(bundle, df_res)
+    if tab_a.open:
+        with tab_a:
+            st.markdown("#### 1. Hiệu năng các chỉ số cổ điển và Mô hình A (Chỉ sử dụng 7 chỉ số CBC)")
+            st.dataframe(
+                bundle["metrics_a_df"].round(4),
+                hide_index=True,
+                width="stretch",
+            )
+            st.markdown("#### 2. Hiệu năng Mô hình B (Kết hợp 7 chỉ số CBC và Ferritin huyết thanh)")
+            st.dataframe(
+                bundle["metrics_b_df"].round(4),
+                hide_index=True,
+                width="stretch",
+            )
+
+    if tab_b.open:
+        with tab_b:
+            st.caption(f"Tập kiểm định gồm {bundle['n_test']} người, ngưỡng 0,45. "
+                       "A dùng CBC, B thêm Ferritin. Chênh lệch tỷ lệ tính bằng điểm phần trăm. "
+                       "Ô trống biểu thị chỉ số không tính được.")
+            for name, (detail, matrix) in algorithm_tables(bundle).items():
+                st.markdown(f"#### {name}")
+                st.dataframe(detail.round(4), hide_index=True, width="stretch")
+                st.markdown(f"**Ma trận nhầm lẫn · {name}**")
+                st.dataframe(matrix, hide_index=True, width="stretch")
+
+    if tab_cm.open:
+        with tab_cm:
+            if st.toggle("Hiện phân tích chuyên sâu và xuất Excel", key="advanced_" + key):
+                try:
+                    with st.spinner("Đang tạo các bảng phân tích…"):
+                        render_analysis_tables(bundle, df_res, ML_FEATURES_CBC, ML_FEATURES_FULL)
+                except Exception as exc:
+                    st.error(f"Chưa tạo được bảng chuyên sâu ({type(exc).__name__}). Kiểm tra SciPy và XlsxWriter. Các thẻ khác vẫn sử dụng được.")
+
+    if tab_data.open:
+        with tab_data:
+            st.dataframe(df_res, hide_index=True, width="stretch")
+            csv_bytes = lambda: df_res.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                f"Tải bộ dữ liệu N = {len(df_res)} (.csv) phục vụ phân tích R / Python",
+                data=csv_bytes, on_click="ignore",
+                file_name=f"THAL_{key[:8]}_N{len(df_res)}.csv",
+                mime="text/csv",
+                icon=":material/download:",
+                width="stretch",
+            )
 
 
 def _finish_boot():
@@ -2423,6 +2541,15 @@ def _finish_boot():
 # ------------------------------------------------------------
 # DATABASE GATE
 # ------------------------------------------------------------
+
+if _database_is_configured() and not st.session_state.get("auth_user"):
+    st.sidebar.header("THAL-SCREEN AI")
+    entry = st.sidebar.radio("Khu vực", ["Nghiên cứu", "Sàng lọc và đăng nhập"], key="entry_area")
+    if entry == "Nghiên cứu":
+        _finish_boot()
+        st.sidebar.caption("Phân tích tệp ẩn danh trong phiên. Chọn Sàng lọc và đăng nhập để mở kho hồ sơ và phân tích hàng loạt.")
+        render_ml_research_lab()
+        st.stop()
 
 if not _database_is_configured():
     _finish_boot()
@@ -2533,15 +2660,8 @@ def render_auth_sidebar():
             st.rerun()
         return
 
-    public_pages = [PAGE_SCREENING, PAGE_ML_LAB]
-    st.session_state["auth_page"] = st.sidebar.radio(
-        "Chế độ sử dụng", public_pages, key="public_page_radio"
-    )
-    st.sidebar.divider()
-    st.sidebar.caption(
-        "Người tham gia có thể tự nhập hồ sơ sàng lọc hoặc xem mô hình NCKH.\n"
-        "Quản trị viên/nhân sự đăng nhập bên dưới để mở Phân tích hàng loạt và Quản trị."
-    )
+    st.session_state["auth_page"] = PAGE_SCREENING
+    st.sidebar.caption("Đăng nhập để mở Phân tích hàng loạt và Quản trị theo quyền tài khoản.")
     auth_mode = st.sidebar.radio(
         "Chế độ", ["Đăng nhập", "Đăng ký nhân sự"],
         key="auth_mode_v9", label_visibility="collapsed",
@@ -2821,6 +2941,7 @@ def load_admin_hierarchy():
             return stale
         raise RuntimeError(state["admin_err"] or "Không tải được danh mục địa giới.")
     try:
+        import requests
         response = requests.get(ADMIN_DATA_URL, timeout=6)
         response.raise_for_status()
         provinces = _parse_admin_payload(response.json())
@@ -3610,6 +3731,7 @@ def _ai_request(user_content, max_tokens=2000):
     payload = {"model": ANTHROPIC_MODEL, "max_tokens": max_tokens, "temperature": 0,
                "messages": [{"role": "user", "content": user_content}]}
     try:
+        import requests
         resp = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01",
@@ -4055,6 +4177,8 @@ def rows_from_dataframe(df, labels, filename, sheet, default_alt, ai_ok, notes, 
         return c if c in ("Có", "Không") else None
 
     rows, unmapped = [], {}
+    if len(df) > BATCH_MAX_TABLE_ROWS:
+        notes.append(f"{source} có {len(df)} dòng. Chỉ đọc {BATCH_MAX_TABLE_ROWS} dòng đầu, hãy chia nhỏ tệp để xử lý phần còn lại.")
     for i, rec in df.head(BATCH_MAX_TABLE_ROWS).iterrows():
         row = _blank_row("", f"Bảng: {source}", default_alt)
         for col, src in mapping.items():
@@ -4192,7 +4316,50 @@ def integrated_next_steps(cat1, cat2, has_cbc, ferritin, hba2, hbe, hplc_done, p
     return steps
 
 
-def analyze_batch_row(idx, rec):
+def _trained_batch(records, bundle):
+    """Tính mỗi mô hình một lần trên nhóm đủ dữ liệu, giữ vị trí gốc của từng hồ sơ."""
+    if not bundle:
+        return {}
+    prepared = {}
+    for i, rec in enumerate(records):
+        hb, rbc, mcv, mch, rdw, hct, mchc, fer = [
+            _to_float(rec.get(k)) for k in ("HGB", "RBC", "MCV", "MCH", "RDW-CV", "HCT", "MCHC", "Ferritin")]
+        if None in (hb, rbc, mcv, mch, rdw):
+            continue
+        try:
+            hb = hb_to_g_dl(hb, _s(rec.get("Đơn vị HGB")) or "g/dL")
+            rbc = rbc_to_t_l(rbc, _s(rec.get("Đơn vị RBC")) or "T/L")
+            cbc = derive_complete_cbc(hb, rbc, mcv, mch, rdw, hct, mchc)
+            indices = calculate_discriminant_indices(hb, rbc, mcv, mch, rdw, fer)
+        except (ValueError, ArithmeticError):
+            continue
+        prepared[i] = (cbc, indices, fer if fer is not None and fer > 0 else None)
+    if not prepared:
+        return {}
+    frame = pd.DataFrame.from_dict({i: dict(cbc, Ferritin=fer) for i, (cbc, _, fer) in prepared.items()}, orient="index")
+    xa = frame[ML_FEATURES_CBC]
+    xb = frame.loc[frame.Ferritin.notna(), ML_FEATURES_FULL]
+    def scores(models, x):
+        return pd.DataFrame({name: model.predict_proba(x)[:, 1] for name, model in models.items()},
+                            index=x.index).to_dict("index")
+    pa = scores(bundle["models_a"], xa)
+    pb = scores(bundle["models_b"], xb) if len(xb) else {}
+    output = {}
+    for side, x in (("a", xa.loc[frame.Ferritin.isna()]), ("b", xb)):
+        if x.empty:
+            continue
+        values = tree_contributions(bundle["models_"+side]["XGBoost"], x)
+        for i, shap in zip(x.index, values):
+            cbc, indices, fer = prepared[i]
+            parts = _contribution_rows(dict(zip(x.columns, shap.tolist())), cbc, fer, fer is not None)
+            probs = pb.get(i, pa[i])
+            result = _format_ml_output(cbc, indices, fer, pa[i], probs, probs["XGBoost"], parts)
+            result.update(trained=True, source=bundle["source"], dataset_id=bundle["dataset_id"])
+            output[i] = result
+    return output
+
+
+def analyze_batch_row(idx, rec, prepared=None):
     label = _s(rec.get(COL_LABEL)) or f"Hồ sơ {idx + 1}"
     age = _to_float(rec.get(COL_AGE))
     sex = _s(rec.get(COL_SEX))
@@ -4235,7 +4402,7 @@ def analyze_batch_row(idx, rec):
                 mcv, mch, rdw = nums["MCV"], nums["MCH"], nums["RDW-CV"]
                 alt_choice = rec.get(COL_ALT) if rec.get(COL_ALT) in ALTITUDE_OPTIONS else "<500 m"
                 hb_adj = hb - ALTITUDE_OPTIONS[alt_choice]
-                ml_res = predict_thal_screen_ai(
+                ml_res = prepared or predict_thal_screen_ai(
                     hb_g_dl=hb, rbc=rbc, mcv=mcv, mch=mch, rdw=rdw,
                     hct=nums.get("HCT"), mchc_g_l=nums.get("MCHC"), ferritin=ferritin,
                 )
@@ -4258,7 +4425,7 @@ def analyze_batch_row(idx, rec):
                     "RBC (T/L)": rbc, "Mentzer": mentzer,
                     "Green & King": ml_res["indices"]["green_king"],
                     "Xác suất ML (Chỉ CBC)": f"{ml_res['probs_a']['XGBoost']*100:.1f}%",
-                    "Xác suất ML (CBC + Ferritin)": f"{ml_res['probs_b']['XGBoost']*100:.1f}%" if ferritin is not None else "Chưa có Ferritin",
+                    "Xác suất ML (CBC + Ferritin)": f"{ml_res['probs_b']['XGBoost']*100:.1f}%" if ml_res["ferritin"] is not None else "Chưa có Ferritin",
                     "Vòng 2 - nguy cơ": cat2,
                 })
         det["cbc_values"] = {c: v for c, v in nums.items() if v is not None}
@@ -4308,7 +4475,7 @@ def analyze_batch_row(idx, rec):
 
 def results_to_excel(results_df, input_df, codebook_df=None):
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+    with pd.ExcelWriter(buf, engine="xlsxwriter", engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}}) as writer:
         results_df.to_excel(writer, sheet_name="Ket_qua", index=False)
         input_df.to_excel(writer, sheet_name="Du_lieu_dau_vao", index=False)
         if codebook_df is not None:
@@ -4459,7 +4626,7 @@ def render_batch_page(user):
         scan = b1.button("Đọc dữ liệu từ file", icon=":material/document_scanner:",
                          type="primary", width="stretch")
         b2.download_button(
-            "Tải file Excel mẫu đầy đủ (có công thức)", data=build_template_xlsx(),
+            "Tải file Excel mẫu đầy đủ (có công thức)", data=build_template_xlsx,
             file_name="Mau_ho_so_Thalassemia_day_du.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             icon=":material/download:", width="stretch",
@@ -4483,6 +4650,8 @@ def render_batch_page(user):
                     rows.append(_blank_row(name, "Lỗi đọc file", default_alt,
                                            f"Không đọc được: {exc}. Có thể nhập tay."))
             progress.progress(1.0, text="Hoàn tất đọc file.")
+            if len(rows) > BATCH_MAX_TOTAL_ROWS:
+                all_notes.append(f"Đã đọc {len(rows)} dòng. Chỉ giữ {BATCH_MAX_TOTAL_ROWS} dòng đầu, hãy tách các tệp thành nhiều lượt.")
             st.session_state["batch_rows"] = rows[:BATCH_MAX_TOTAL_ROWS]
             st.session_state["batch_notes"] = all_notes
             st.session_state["batch_ver"] = st.session_state.get("batch_ver", 0) + 1
@@ -4512,7 +4681,8 @@ def render_batch_page(user):
     if run:
         records = edited.to_dict("records")
         with st.spinner("Đang chạy mô hình Học máy và giải thích SHAP..."):
-            st.session_state["batch_results"] = [analyze_batch_row(i, r) for i, r in enumerate(records)]
+            prepared = _trained_batch(records, st.session_state.get("trained_ml_bundle"))
+            st.session_state["batch_results"] = [analyze_batch_row(i, r, prepared.get(i)) for i, r in enumerate(records)]
             st.session_state["batch_input_df"] = edited.copy()
             st.session_state["batch_codebook_df"] = codebook_summary_df(cb)
 
@@ -4520,6 +4690,14 @@ def render_batch_page(user):
     if not results:
         return
 
+    if not edited.equals(st.session_state["batch_input_df"]):
+        st.warning("Dữ liệu đã thay đổi. Bấm Phân tích tất cả hồ sơ để cập nhật kết quả.")
+        return
+    _batch_views(results)
+
+
+@st.fragment
+def _batch_views(results):
     st.divider()
     st.subheader(":material/monitoring: 3. Kết quả phân tích Học máy")
     counts = Counter(r.get("Mức lưu ý cao nhất") for r in results if r.get("Trạng thái") == "OK")
@@ -4539,39 +4717,52 @@ def render_batch_page(user):
                 "Vòng 2 - nguy cơ", "HbA2 (%)", "HbE (%)",
                 "Vòng 3 - mức lưu ý", "Vòng 3 - đối chiếu BYT", "Mức lưu ý cao nhất", "Bước tiếp theo",
                 "Trạng thái", "Cảnh báo"]
-    show_cols = ["Hồ sơ", "MCV", "MCH", "RBC (T/L)", "Mentzer", "Ferritin",
-                 "Xác suất ML (Chỉ CBC)", "Xác suất ML (CBC + Ferritin)",
-                 "Vòng 2 - nguy cơ", "Mức lưu ý cao nhất", "Bước tiếp theo", "Trạng thái"]
-    full_df = pd.DataFrame([{k: v for k, v in r.items() if k != "_detail"} for r in results]).reindex(columns=all_cols)
-    view_df = full_df[show_cols]
-
-    risk_subset = ["Vòng 2 - nguy cơ", "Mức lưu ý cao nhất"]
-    try:
-        styled = view_df.style.map(_risk_cell_style, subset=[c for c in risk_subset if c in view_df.columns])
-    except AttributeError:
-        styled = view_df.style.applymap(_risk_cell_style, subset=[c for c in risk_subset if c in view_df.columns])
-    st.dataframe(styled, width="stretch", hide_index=True)
-
-    input_df = st.session_state.get("batch_input_df")
-    if input_df is not None:
-        st.download_button(
-            "Tải kết quả Excel (đầy đủ xác suất Học máy + chỉ số phái sinh)",
-            data=results_to_excel(full_df, input_df, st.session_state.get("batch_codebook_df")).getvalue(),
-            file_name=f"Ket_qua_THAL_SCREEN_AI_{date.today().isoformat()}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            icon=":material/download:", width="stretch",
-        )
-
-    ok_idx = [i for i, r in enumerate(results) if r.get("Trạng thái") == "OK"]
-    if ok_idx:
-        st.markdown("### :material/clinical_notes: Xem chi tiết giải thích SHAP cho từng hồ sơ")
-        pick = st.selectbox(
-            "Chọn hồ sơ", ok_idx, key="batch_detail_pick",
-            format_func=lambda i: f"{i + 1}. {results[i]['Hồ sơ']} — {results[i].get('Mức lưu ý cao nhất') or 'chưa phân tầng'}",
-        )
-        det = results[pick]["_detail"]
-        if "r2" in det and "ml" in det["r2"]:
-            render_shap_explanation_card(det["r2"]["ml"])
+    trained = next((r["_detail"]["r2"]["ml"] for r in results if "r2" in r["_detail"]), None)
+    if trained and not trained.get("trained"):
+        st.warning("Chưa huấn luyện mô hình. Xác suất trong bảng là ước tính minh họa, không dùng để đánh giá hiệu năng.")
+    elif trained:
+        st.caption("Mô hình trong phiên · " + trained["source"])
+    overview, person = st.tabs(["Tổng hợp", "Từng người"], key="batch_views", on_change="rerun")
+    if overview.open:
+        with overview:
+            full = pd.DataFrame([{k: v for k, v in r.items() if k != "_detail"} for r in results]).reindex(columns=all_cols)
+            full.insert(0, "STT", np.arange(1, len(full)+1))
+            full["Nguồn mô hình"] = [r["_detail"]["r2"]["ml"].get("source", "Ước tính minh họa")
+                                     if "r2" in r["_detail"] else "Chưa tính" for r in results]
+            for name in ("Logistic Regression", "Random Forest", "XGBoost"):
+                for side in ("a", "b"):
+                    scores = []
+                    for record in results:
+                        ml = record["_detail"].get("r2", {}).get("ml")
+                        scores.append(100*ml["probs_"+side][name] if ml and (side == "a" or ml.get("ferritin") is not None) else None)
+                    full[name+" "+side.upper()+" (%)"] = scores
+            q = st.text_input("Tìm hồ sơ theo mã hoặc STT", key="batch_search").strip()
+            view = full if not q else full[full["Hồ sơ"].str.contains(q, case=False, regex=False) | (full.STT.astype(str)==q)]
+            st.caption(f"Hiển thị {len(view)}/{len(full)} hồ sơ, gồm cả hồ sơ thiếu dữ liệu.")
+            st.dataframe(view.replace("", None).round(4), width="stretch", hide_index=True,
+                         column_config={"Hồ sơ": st.column_config.TextColumn(pinned=True)})
+            source = st.session_state["batch_input_df"]
+            codes = st.session_state.get("batch_codebook_df")
+            st.download_button("Tải Excel toàn bộ hồ sơ", data=lambda: results_to_excel(full, source, codes).getvalue(),
+                               file_name="Ket_qua_THAL.xlsx", on_click="ignore")
+    if person.open:
+        with person:
+            pick = st.selectbox("Chọn hồ sơ", range(len(results)), key="batch_detail_pick",
+                                format_func=lambda i: f"{i+1} · {results[i]['Hồ sơ']}")
+            if pick is None:
+                return
+            rec = results[pick]
+            det = rec["_detail"]
+            st.text(f"Hồ sơ {pick+1} · {rec['Hồ sơ']} · {rec['Trạng thái']}")
+            if rec.get("Cảnh báo"):
+                st.warning(rec["Cảnh báo"])
+            st.dataframe(pd.DataFrame([{"Nội dung": k, "Kết quả": str(v)} for k,v in rec.items()
+                                       if k != "_detail" and v is not None and str(v).strip()]),
+                         hide_index=True, width="stretch")
+            if "r2" in det:
+                render_shap_explanation_card(det["r2"]["ml"])
+            else:
+                st.info("Hồ sơ này chưa đủ chỉ số để tính xác suất bằng mô hình.")
 
 
 FACILITY_DISPLAY_LIMIT = 12
@@ -5216,6 +5407,6 @@ if st.session_state.get("round2_unlocked", False):
 
 st.divider()
 st.caption(
-    "THAL-SCREEN AI (V6 Research Edition) — Đề tài NCKH Trường Đại học Phan Châu Trinh & Bệnh viện Trung ương Huế. "
+    "THAL-SCREEN AI (V7 Research Edition) — Đề tài NCKH Trường Đại học Phan Châu Trinh & Bệnh viện Trung ương Huế. "
     "Công cụ hỗ trợ sàng lọc và phân tầng nguy cơ bằng Học máy có giải thích (SHAP), không thay thế chẩn đoán xác định di truyền."
 )
