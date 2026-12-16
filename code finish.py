@@ -2387,7 +2387,7 @@ def _show_individual(bundle, data):
 
 
 def render_ml_research_lab():
-    """Trang Huấn luyện & Kiểm định Mô hình Học máy bám sát Đề cương NCKH tại BV Trung ương Huế."""
+    _check_research_access()
     st.header(":material/model_training: Phân tích nghiên cứu Thalassemia")
     st.caption(
         "Phân khu phục vụ trực tiếp Mục tiêu 1 & Mục tiêu 2 của Đề tài NCKH tại Bệnh viện Trung ương Huế: "
@@ -2472,8 +2472,8 @@ def render_ml_research_lab():
     _research_results(bundle, df_res)
 
 
-@st.fragment
 def _research_results(bundle, df_res):
+    _check_research_access()
     key = bundle["dataset_id"]
     overview, person, tab_a, tab_b, tab_cm, tab_data = st.tabs(
         ["Tổng hợp", "Từng người", "Hiệu năng", "So sánh A/B", "Chuyên sâu & Excel", "Dữ liệu"],
@@ -2542,35 +2542,51 @@ def _finish_boot():
 # DATABASE GATE
 # ------------------------------------------------------------
 
-if _database_is_configured() and not st.session_state.get("auth_user"):
-    st.sidebar.header("THAL-SCREEN AI")
-    entry = st.sidebar.radio("Khu vực", ["Nghiên cứu", "Sàng lọc và đăng nhập"], key="entry_area")
-    if entry == "Nghiên cứu":
-        _finish_boot()
-        st.sidebar.caption("Phân tích tệp ẩn danh trong phiên. Chọn Sàng lọc và đăng nhập để mở kho hồ sơ và phân tích hàng loạt.")
-        render_ml_research_lab()
-        st.stop()
+def logout_user():
+    st.session_state.clear()
+
+
+def _invalidate_session(message):
+    logout_user()
+    st.session_state["_login_message"] = message
+    st.rerun()
+    st.stop()
+
+
+def _check_research_access():
+    user = st.session_state.get("auth_user")
+    if (not user or user.get("role") not in ("staff", "admin")
+            or user.get("status") != "approved"
+            or st.session_state.get("_auth_db") != DB_CONFIG_ID):
+        _invalidate_session("Vui lòng đăng nhập bằng tài khoản đã được duyệt.")
+
+
+def _start_session(user):
+    logout_user()
+    st.session_state.update(auth_user=user, _auth_db=DB_CONFIG_ID, auth_page=PAGE_ML_LAB)
+    st.rerun()
+
+
+def _refresh_access():
+    _check_research_access()
+    user = st.session_state["auth_user"]
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT role, status FROM user_accounts WHERE id = ? AND username = ?",
+            (user["id"], user["username"]),
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row or row[1] != "approved" or row[0] != user["role"]:
+        _invalidate_session("Quyền truy cập đã thay đổi. Vui lòng đăng nhập lại.")
+
 
 if not _database_is_configured():
+    logout_user()
     _finish_boot()
     st.title("THAL-SCREEN AI")
-    st.warning("Chế độ nghiên cứu không lưu hồ sơ. Chỉ tải dữ liệu đã ẩn danh. Cấu hình PostgreSQL để mở các chức năng quản lý và sàng lọc.")
-    with st.expander("Cấu hình database bền vững", expanded=False):
-        st.code(
-            'DB_HOST = "<host của Supabase pooler>"\n'
-            'DB_PORT = 6543\n'
-            'DB_NAME = "postgres"\n'
-            'DB_USER = "<user của Supabase>"\n'
-            'DB_PASSWORD = "<mật khẩu database>"\n\n'
-            'ADMIN_USERNAME = "<tên đăng nhập quản trị>"\n'
-            'ADMIN_PASSWORD = "<mật khẩu quản trị mạnh>"',
-            language="toml",
-        )
-        st.caption(
-            "Đặt các giá trị này trong Streamlit Cloud → Manage app → Settings → Secrets. "
-            "Không cần percent-encode mật khẩu khi dùng DB_PASSWORD riêng."
-        )
-    render_ml_research_lab()
+    st.warning("Đăng nhập và nghiên cứu đang khóa vì chưa cấu hình cơ sở dữ liệu tài khoản. Hãy liên hệ quản trị viên.")
     st.stop()
 
 
@@ -2582,20 +2598,36 @@ def _init_admin_once(username, config_id):
 
 def _retry_db():
     _net_state().update(db_fail_at=0.0, db_err="")
-    st.session_state.pop("_db_notice", None)
-    st.session_state.pop("_research_only", None)
     _init_database_once.clear(DB_SCHEMA_READY, DB_CONFIG_ID)
 
 
-if st.session_state.get("_research_only"):
-    _finish_boot()
-    st.warning(st.session_state.get("_db_notice", "Chưa kết nối kho hồ sơ."))
-    st.caption("Chế độ nghiên cứu không lưu hồ sơ. Chỉ tải dữ liệu đã ẩn danh.")
-    if SUPABASE_POOLER:
-        st.caption(f"Supabase Pooler · Cổng {DB_PORT} · Yêu cầu SSL. Khi cần hỗ trợ, chỉ gửi mã lỗi ở trên.")
-    st.button("Thử kết nối lại", on_click=_retry_db)
-    render_ml_research_lab()
-    st.stop()
+# Hiện biểu mẫu trước khi gọi PostgreSQL. Khách chỉ được tự sàng lọc và đăng ký.
+_signin = False
+if not st.session_state.get("auth_user"):
+    if any(k in st.session_state for k in ("trained_ml_bundle", "research_df", "batch_results", "_auth_db")):
+        logout_user()
+    st.sidebar.header("THAL-SCREEN AI")
+    _entry = st.sidebar.radio("Khu vực", ["Đăng nhập nghiên cứu", "Tự sàng lọc / Đăng ký nhân sự"], key="entry_area")
+    if _entry == "Đăng nhập nghiên cứu":
+        _finish_boot()
+        left, center, right = st.columns([1, 2, 1])
+        with center:
+            st.title("THAL-SCREEN AI")
+            with st.container(border=True):
+                st.subheader(":material/lock: Đăng nhập nghiên cứu")
+                st.caption("Dành cho quản trị viên và nhân sự đã được duyệt.")
+                if message := st.session_state.pop("_login_message", ""):
+                    st.warning(message)
+                with st.form("research_login", clear_on_submit=True):
+                    _login = st.text_input("Tên đăng nhập hoặc email")
+                    _password = st.text_input("Mật khẩu", type="password")
+                    _signin = st.form_submit_button("Đăng nhập", type="primary", width="stretch")
+                st.caption("Chưa có tài khoản? Chọn Tự sàng lọc / Đăng ký nhân sự trong thanh bên.")
+                if not _signin:
+                    st.stop()
+                if not _login.strip() or not _password:
+                    st.warning("Hãy điền đủ tên đăng nhập và mật khẩu.")
+                    st.stop()
 
 try:
     if LOCAL_DB:
@@ -2605,6 +2637,14 @@ try:
     with st.spinner("Đang kiểm tra kết nối kho hồ sơ…"):
         _ensure_schema_once()
         _init_admin_once(ADMIN_USERNAME or "-", DB_CONFIG_ID)
+        if _signin:
+            result, message = authenticate_user(_login, _password)
+            if result:
+                _start_session(result)
+            st.error(message)
+            st.stop()
+        if st.session_state.get("auth_user"):
+            _refresh_access()
 except Exception as exc:
     _finish_boot()
     if LOCAL_DB:
@@ -2615,36 +2655,29 @@ except Exception as exc:
         notice = "Thiếu trình kết nối PostgreSQL. Hãy cài psycopg[binary,pool] trong requirements.txt."
     else:
         notice = _net_state()["db_err"] or _db_failure("06 Tài khoản", exc)
-    st.session_state.update(_research_only=True, _db_notice=notice)
-    st.rerun()
+    if st.session_state.get("auth_user"):
+        _invalidate_session("Không xác minh được quyền truy cập. Phiên đã đóng để bảo vệ dữ liệu.")
+    st.error("Không thể xác minh tài khoản. Khu vực nghiên cứu đang khóa.")
+    st.caption(notice)
+    st.button("Thử lại", on_click=_retry_db)
     st.stop()
 _finish_boot()
 
 
-# ------------------------------------------------------------
-# AUTH UI
-# ------------------------------------------------------------
-
 def current_auth_user():
     return st.session_state.get("auth_user")
-
-
-def logout_user():
-    for key in list(st.session_state):
-        del st.session_state[key]
 
 
 def render_auth_sidebar():
     user = current_auth_user()
     st.sidebar.header(":material/lock: Tài khoản và điều hướng")
 
-    # Mở khu vực Huấn luyện & Kiểm định Mô hình ML cho cả chế độ nghiên cứu công khai và nhân sự
     if user:
         role_label = "Quản trị viên" if user["role"] == "admin" else "Nhân sự được duyệt"
         st.sidebar.success(f"Đang đăng nhập: **{user['full_name']}**\n\n{role_label}",
                            icon=":material/verified_user:")
 
-        pages = [PAGE_SCREENING, PAGE_BATCH, PAGE_ML_LAB] + ([PAGE_ADMIN] if user["role"] == "admin" else [])
+        pages = [PAGE_ML_LAB, PAGE_SCREENING, PAGE_BATCH] + ([PAGE_ADMIN] if user["role"] == "admin" else [])
         page = st.sidebar.radio("Khu vực làm việc", pages, key="auth_page_radio")
         if user["role"] != "admin":
             st.sidebar.info(
@@ -2661,24 +2694,26 @@ def render_auth_sidebar():
         return
 
     st.session_state["auth_page"] = PAGE_SCREENING
-    st.sidebar.caption("Đăng nhập để mở Phân tích hàng loạt và Quản trị theo quyền tài khoản.")
+    st.sidebar.caption("Đăng nhập để mở khu vực nghiên cứu và phân tích hàng loạt.")
     auth_mode = st.sidebar.radio(
         "Chế độ", ["Đăng nhập", "Đăng ký nhân sự"],
         key="auth_mode_v9", label_visibility="collapsed",
     )
 
     if auth_mode == "Đăng nhập":
-        with st.sidebar.form("login_form"):
+        with st.sidebar.form("login_form", clear_on_submit=True):
             login_value = st.text_input("Tên đăng nhập hoặc email")
             password = st.text_input("Mật khẩu", type="password")
             login_submit = st.form_submit_button("Đăng nhập", icon=":material/login:",
                                                  width="stretch")
         if login_submit:
-            user_result, message = authenticate_user(login_value, password)
+            try:
+                user_result, message = authenticate_user(login_value, password)
+            except Exception:
+                st.sidebar.error("Không xác minh được tài khoản. Vui lòng thử lại sau.")
+                st.stop()
             if user_result:
-                st.session_state["auth_user"] = user_result
-                st.session_state["auth_page"] = PAGE_SCREENING
-                st.rerun()
+                _start_session(user_result)
             else:
                 st.sidebar.error(message, icon=":material/error:")
 
@@ -4597,8 +4632,8 @@ def _editor_column_config():
     return cfg
 
 
-@st.fragment
 def render_batch_page(user):
+    _check_research_access()
     st.header(":material/batch_prediction: Phân tích hồ sơ hàng loạt (Tích hợp Học máy & SHAP)")
     st.caption(
         "Phân tích nhiều hồ sơ cùng lúc bằng cả Mô hình A (Chỉ CBC) và Mô hình B (CBC + Ferritin): "
@@ -4696,8 +4731,8 @@ def render_batch_page(user):
     _batch_views(results)
 
 
-@st.fragment
 def _batch_views(results):
+    _check_research_access()
     st.divider()
     st.subheader(":material/monitoring: 3. Kết quả phân tích Học máy")
     counts = Counter(r.get("Mức lưu ý cao nhất") for r in results if r.get("Trạng thái") == "OK")
@@ -4846,11 +4881,11 @@ st.sidebar.divider()
 auth_user = current_auth_user()
 active_page = st.session_state.get("auth_page", PAGE_SCREENING)
 
-if active_page == PAGE_ML_LAB:
+if auth_user and active_page == PAGE_ML_LAB:
     render_ml_research_lab()
     st.stop()
 
-if auth_user and active_page == PAGE_ADMIN:
+if auth_user and auth_user.get("role") == "admin" and active_page == PAGE_ADMIN:
     render_admin_console(auth_user)
     st.stop()
 
@@ -5407,6 +5442,9 @@ if st.session_state.get("round2_unlocked", False):
 
 st.divider()
 st.caption(
-    "THAL-SCREEN AI (V7 Research Edition) — Đề tài NCKH Trường Đại học Phan Châu Trinh & Bệnh viện Trung ương Huế. "
+    "THAL-SCREEN AI (V7.1 Research Edition) — Đề tài NCKH Trường Đại học Phan Châu Trinh & Bệnh viện Trung ương Huế. "
     "Công cụ hỗ trợ sàng lọc và phân tầng nguy cơ bằng Học máy có giải thích (SHAP), không thay thế chẩn đoán xác định di truyền."
 )
+
+
+
