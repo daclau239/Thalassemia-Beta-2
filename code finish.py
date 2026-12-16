@@ -18,7 +18,7 @@ from urllib.parse import quote
 # Trên máy chủ dùng chung, giới hạn số luồng mặc định.
 os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-import streamlit as st
+import streamlit as stf
 
 # ===== THAL-SCREEN AI: HỆ THỐNG HỌC MÁY DỰ ĐOÁN NGUY CƠ MANG GEN THALASSEMIA =====
 # Đề tài NCKH: Xây dựng và đánh giá mô hình học máy dự đoán nguy cơ mang gen Thalassemia
