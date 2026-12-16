@@ -2414,7 +2414,7 @@ def render_ml_research_lab():
 
     st.caption("Có thể thêm cột ID chứa mã nghiên cứu ẩn danh. TXT/TSV cần dòng tiêu đề và mỗi người một dòng. Có thể dùng Tab, chấm phẩy, dấu phẩy hoặc |. "
                "Hb và MCHC dùng g/L. Nhãn 0 và 1 cần ít nhất 5 dòng mỗi nhóm. Chỉ tải dữ liệu đã ẩn danh.")
-    st.download_button("Tải mẫu TXT mô phỏng (300 dòng)", _sample_txt,
+    st.download_button("Tải mẫu TXT mô phỏng", _sample_txt,
                        file_name="THAL_mo_phong.txt", mime="text/plain", on_click="ignore")
     state = st.session_state
     if use_sim:
@@ -2476,7 +2476,7 @@ def _research_results(bundle, df_res):
     _check_research_access()
     key = bundle["dataset_id"]
     overview, person, tab_a, tab_b, tab_cm, tab_data = st.tabs(
-        ["Tổng hợp", "Từng người", "Hiệu năng", "So sánh A/B", "Chuyên sâu & Excel", "Dữ liệu"],
+        ["Tổng hợp", "Cá nhân", "Hiệu năng", "So sánh", "Chuyên sâu & Excel", "Dữ liệu"],
         key="research_views_"+key, on_change="rerun")
     if overview.open:
         with overview:
